@@ -5,9 +5,10 @@
 //! keyboard the guest's ⌘ is the host's Super (the Windows key on Windows), and paste, select
 //! all, quit and close are the guest's. On Linux and Windows the window holds the keyboard grab
 //! whenever it has the keyboard ([`Grab::holds_keyboard`]): the compositor's shortcuts inhibitor
-//! on Wayland, an X keyboard grab under X11, a low-level keyboard hook on Windows, so the shell's
-//! own shortcuts (Super alone, Super+V, Alt+Tab, Alt+F4) reach the guest too. The OS takes the
-//! grab only while the window has the keyboard, and gives it back when it loses it. On macOS
+//! on Wayland, an X keyboard grab under X11, the runtime's own low-level keyboard hook on Windows
+//! (which leaves Ctrl, Alt and Shift to a remapper such as PowerToys, `native/windows.rs`), so
+//! the shell's own shortcuts (Super alone, Super+V, Alt+Tab, Alt+F4) reach the guest too. The
+//! OS takes the grab only while the window has the keyboard, and gives it back when it loses it. On macOS
 //! AppKit hands the application every ⌘ chord the shell leaves, and the window takes each before
 //! the menu does (`native/macos/input.rs`); the system's own (⌘Tab, ⌘Space, Mission Control, the
 //! screenshot keys) stay the host's, as only an undocumented call turns them off. Win+L and

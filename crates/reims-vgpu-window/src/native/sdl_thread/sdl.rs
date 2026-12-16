@@ -924,9 +924,49 @@ fn warp_moves_the_pointer(driver: &str, wayland_session: bool) -> bool {
     }
 }
 
-/// Asks SDL for the keyboard grab (`wanted`), or lets it go (the module doc), logging what that
-/// left.
+/// Asks for the keyboard grab (`wanted`), or lets it go (the module doc), logging what that left:
+/// SDL's grab, or on Windows the runtime's own hook (`super::super::windows`, "The keyboard
+/// grab"), which leaves the modifiers to a remapper.
 pub(crate) fn grab_keyboard(shell: &Shell, wanted: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: the window is SDL's, on this thread.
+        let held = unsafe { super::super::windows::hold_keyboard(shell.sdl, wanted) };
+        log::info!(
+            target: "reims_vgpu_window",
+            "window {:?}: {}",
+            shell.window.title(),
+            hook_outcome(wanted, held.as_ref().err().map(String::as_str))
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    sdl_grab_keyboard(shell, wanted);
+}
+
+/// What holding the keyboard with the runtime's hook on Windows (`wanted`) or letting it go
+/// left, with the error where Windows refused the hook (`super::super::windows::hold_keyboard`).
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(
+        dead_code,
+        reason = "only Windows holds the keyboard with the runtime's hook"
+    )
+)]
+fn hook_outcome(wanted: bool, refused: Option<&str>) -> String {
+    match (wanted, refused) {
+        (true, None) => "keyboard grabbed: the runtime's hook takes Windows' shortcuts for the \
+                         guest, and leaves Ctrl, Alt and Shift to a remapper"
+            .into(),
+        (true, Some(error)) => {
+            format!("cannot hook the keyboard ({error}): Windows keeps its own shortcuts")
+        }
+        (false, _) => "keyboard grab let go: Windows' shortcuts are its own again".into(),
+    }
+}
+
+/// Asks SDL for the keyboard grab (`wanted`), or lets it go, logging what that left.
+#[cfg(not(target_os = "windows"))]
+fn sdl_grab_keyboard(shell: &Shell, wanted: bool) {
     // SAFETY: the window is SDL's, on this thread.
     let asked = unsafe { SDL_SetWindowKeyboardGrab(shell.sdl, wanted) };
     let refused = (!asked).then(crate::sdl::sdl_error);
@@ -978,6 +1018,13 @@ pub(crate) fn keys_follow(_shell: &Shell) {}
 
 /// What asking for the keyboard grab (`wanted`) or letting it go left: whether SDL then holds it
 /// (`held`), and the error where SDL refused it.
+#[cfg_attr(
+    all(target_os = "windows", not(test)),
+    expect(
+        dead_code,
+        reason = "Windows holds the keyboard with the runtime's hook"
+    )
+)]
 fn grab_outcome(wanted: bool, held: bool, refused: Option<&str>) -> String {
     match (wanted, held, refused) {
         (true, true, _) => "keyboard grabbed: SDL holds the keyboard grab, so the compositor's \
@@ -1384,5 +1431,16 @@ mod tests {
             grab_outcome(false, false, None),
             "keyboard grab let go: the compositor's shortcuts are its own again"
         );
+    }
+
+    /// The Windows hook's log says what it leaves to a remapper, and why Windows refused it.
+    #[test]
+    fn the_hooks_log_names_what_it_leaves_and_why_it_failed() {
+        assert!(hook_outcome(true, None).contains("leaves Ctrl, Alt and Shift"));
+        assert_eq!(
+            hook_outcome(true, Some("Access is denied.")),
+            "cannot hook the keyboard (Access is denied.): Windows keeps its own shortcuts"
+        );
+        assert!(hook_outcome(false, None).starts_with("keyboard grab let go"));
     }
 }
