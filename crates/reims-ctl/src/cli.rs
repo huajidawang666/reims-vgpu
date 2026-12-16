@@ -3502,7 +3502,16 @@ mod tests {
 
     #[test]
     fn usb_takes_json_with_a_change() {
-        let argv = ["ctl", "usb", "t", "--json", "--add", "1-2", "--remove", "05ac:8103"];
+        let argv = [
+            "ctl",
+            "usb",
+            "t",
+            "--json",
+            "--add",
+            "1-2",
+            "--remove",
+            "05ac:8103",
+        ];
         match Cli::try_parse_from(argv).unwrap().command {
             Some(Cmd::Usb {
                 name,
