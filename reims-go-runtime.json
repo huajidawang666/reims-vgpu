@@ -4,6 +4,7 @@
     "client-window-close",
     "display-fixed-mode",
     "nested-virt-nonfatal",
+    "usb-host-win32-v1",
     "vm-suspend",
     "win10-compat",
     "win10-startup-ipis",
