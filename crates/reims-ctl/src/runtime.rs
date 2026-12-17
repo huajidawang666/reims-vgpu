@@ -2012,7 +2012,24 @@ pub fn start_with_args(
         ..context(vm, host)?
     };
     let sock = vm.qmp_socket_made();
-    let inv = qemu::invocation_at(vm, &ctx, incoming, &sock)?;
+    let touch = if !headless
+        && incoming.is_none()
+        && vm.config.q35.is_some()
+        && std::env::var_os("REIMS_CTL_TRACKPAD").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        match crate::opencore::trackpad::boot(vm) {
+            Ok(copy) => Some(copy),
+            Err(err) => {
+                progress(&format!(
+                    "Trackpad unavailable, using original OpenCore: {err:#}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let inv = qemu::invocation_at(touch.as_ref().unwrap_or(vm), &ctx, incoming, &sock)?;
     let manager = UserManager::current();
     let launch = launch(vm.name(), manager);
     if let Launch::Scope(unit) = &launch {

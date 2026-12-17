@@ -201,6 +201,9 @@ pub enum Cmd {
         /// Take this device back from the VM (repeatable)
         #[arg(long, value_name = "DEVICE")]
         remove: Vec<String>,
+        /// Machine-readable output: the devices, and what a change did
+        #[arg(long)]
+        json: bool,
     },
     /// List this host's disks, and give a VM whole ones or take them back (Linux)
     #[command(after_help = DISKS_HELP)]
@@ -1204,7 +1207,12 @@ pub fn main(cli: Cli) -> Result<i32> {
             None => downloads(),
             Some(DownloadsCmd::Delete { names, yes }) => delete_downloads(&names, yes)?,
         },
-        Cmd::Usb { name, add, remove } => usb(host, name.as_deref(), &add, &remove)?,
+        Cmd::Usb {
+            name,
+            add,
+            remove,
+            json,
+        } => usb(host, name.as_deref(), &add, &remove, json)?,
         Cmd::Disks { name, add, remove } => disks(host, name.as_deref(), &add, &remove)?,
         Cmd::Logs {
             name,
@@ -2373,8 +2381,14 @@ fn usb_verdict(
 }
 
 /// `reims-ctl usb`: this host's USB devices, or a VM's choice of them, changed by `add` and
-/// `remove` first.
-fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Result<()> {
+/// `remove` first; with `json`, the devices and what the change did as [`usb_json`] gives them.
+fn usb(
+    host: Host,
+    name: Option<&str>,
+    add: &[String],
+    remove: &[String],
+    json: bool,
+) -> Result<()> {
     use crate::usb;
     if let Err(why) = usb::available(host) {
         bail!("{why}");
@@ -2385,6 +2399,9 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
     let Some(name) = name else {
         if !add.is_empty() || !remove.is_empty() {
             bail!("name the VM to give the devices to: reims-ctl usb NAME --add DEVICE");
+        }
+        if json {
+            return usb_json(&usb::rows(&[], &devices), &devices, false, unlisted, &[]);
         }
         if devices.is_empty() {
             println!("{}", usb::none_listed(unlisted));
@@ -2397,6 +2414,8 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
         return Ok(());
     };
     let mut vm = Registry::load()?.open(name)?;
+    // What the change did, a sentence a device.
+    let mut said = Vec::new();
     if !add.is_empty() || !remove.is_empty() {
         // Each named in the list as it was, then turned over in the settings as they are.
         let rows = usb::rows(&vm.config.usb, &devices);
@@ -2423,13 +2442,13 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
                 Err(e) => return Err(e),
             };
             match (r.chosen.is_some(), on) {
-                (true, true) => println!("{name}: {} has it already", r.name()),
-                (false, false) => println!("{name}: {} isn't the VM's", r.name()),
+                (true, true) => said.push(format!("{name}: {} has it already", r.name())),
+                (false, false) => said.push(format!("{name}: {} isn't the VM's", r.name())),
                 _ => picks.push(r.clone()),
             }
         }
         if !picks.is_empty() || !absent.is_empty() {
-            let (saved, said) = usb::apply(&vm, |cur| {
+            let (saved, done) = usb::apply(&vm, |cur| {
                 let mut c = picks
                     .iter()
                     .fold(cur.to_vec(), |c, r| usb::toggle(&c, &devices, r));
@@ -2440,13 +2459,17 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
                 }
                 c
             })?;
-            for s in said {
-                println!("{s}");
-            }
+            said.extend(done);
             vm = saved;
         }
     }
     let rows = usb::rows(&vm.config.usb, &devices);
+    if json {
+        return usb_json(&rows, &devices, true, unlisted, &said);
+    }
+    for s in &said {
+        println!("{s}");
+    }
     if rows.is_empty() || unlisted.is_some() {
         println!("{}", usb::none_listed(unlisted));
     }
@@ -2461,6 +2484,53 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
             "Give {name} one with: reims-ctl usb {name} --add NUMBER; take one back with --remove NUMBER"
         );
     }
+    Ok(())
+}
+
+/// `reims-ctl usb --json`: `rows` as an interface reads them, each with its IDs, name, port,
+/// kinds, whether the guest can have it and whether the VM has it (where `vm`, the rows being
+/// a VM's), why none is listed where none can be, and `said`, what a change did.
+fn usb_json(
+    rows: &[crate::usb::Row],
+    devices: &[crate::usb::HostDevice],
+    vm: bool,
+    unlisted: Option<String>,
+    said: &[String],
+) -> Result<()> {
+    let list: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::json!({
+                "id": r.id(),
+                "name": r.name(),
+                "plugged": r.device.is_some(),
+                "notes": r.notes(devices),
+            });
+            if vm {
+                v["chosen"] = r.chosen.is_some().into();
+            }
+            match (&r.device, &r.chosen) {
+                (Some(d), _) => {
+                    v["port"] = d.port.clone().into();
+                    v["kinds"] = d.kinds.clone().into();
+                    v["usable"] = d.usable().into();
+                    v["held"] = d.holds().is_some().into();
+                }
+                (None, Some(u)) => {
+                    if let Some(p) = &u.port {
+                        v["port"] = p.clone().into();
+                    }
+                }
+                _ => {}
+            }
+            v
+        })
+        .collect();
+    let mut out = serde_json::json!({ "devices": list, "said": said });
+    if let Some(why) = unlisted {
+        out["unlisted"] = why.into();
+    }
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -3426,6 +3496,34 @@ mod tests {
     fn set_args(argv: &[&str]) -> SetArgs {
         match Cli::try_parse_from(argv).unwrap().command {
             Some(Cmd::Set(a)) => *a,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn usb_takes_json_with_a_change() {
+        let argv = [
+            "ctl",
+            "usb",
+            "t",
+            "--json",
+            "--add",
+            "1-2",
+            "--remove",
+            "05ac:8103",
+        ];
+        match Cli::try_parse_from(argv).unwrap().command {
+            Some(Cmd::Usb {
+                name,
+                add,
+                remove,
+                json,
+            }) => {
+                assert_eq!(name.as_deref(), Some("t"));
+                assert_eq!(add, ["1-2"]);
+                assert_eq!(remove, ["05ac:8103"]);
+                assert!(json);
+            }
             _ => unreachable!(),
         }
     }

@@ -18,12 +18,19 @@
 //!   pixels over its size are 1 at any scale, so the scale its guest is told is SDL's display
 //!   scale of the window, its monitor's content scale (`super::sdl_thread::sdl::screen_scale`):
 //!   1.5 at 150%.
-//! - **The keyboard grab** (`SDL_SetWindowKeyboardGrab`, `crate::grab`) is a low-level keyboard
-//!   hook SDL installs on the UI thread while the window has the keyboard, which takes the
-//!   system's shortcuts (the Windows key, Alt+Tab, Alt+Esc) before Windows does (read from SDL
-//!   3.4.18's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
-//!   Windows' own. Windows calls the hook on that thread, so it is answered
-//!   between the thread's events and jobs.
+//! - **The keyboard grab** (`crate::grab`, [`hold_keyboard`]) is the runtime's own low-level
+//!   keyboard hook on the UI thread, not SDL's (`SDL_SetWindowKeyboardGrab`). SDL's hook takes
+//!   the Ctrl, Alt and Windows keys themselves, and Tab and Esc alone, before any hook set before
+//!   it (read from SDL 3.4.18's code, `WIN_KeyboardHookProc`), so a remapper's hook (PowerToys'
+//!   Keyboard Manager) never saw them: a right Alt or Ctrl the person maps to an arrow typed Alt
+//!   or Ctrl in the guest (reported on a Windows 11 host). This hook takes only what Windows acts
+//!   on itself, the Windows keys, Print Screen, Tab and Esc with Alt and Esc with Ctrl, while a
+//!   window that holds the keyboard is the foreground one, and posts each to the window as the
+//!   key message Windows would have sent; the rest, the modifiers among them, go on down the
+//!   chain. A remapper's injected keys come back to it at the chain's top, and Alt and Ctrl are
+//!   read as Windows has them after the remapper (`GetAsyncKeyState`), 待验证 on a host with
+//!   PowerToys. No hook sees Win+L or Ctrl+Alt+Del: they stay Windows' own. Windows calls the
+//!   hook on that thread, so it is answered between the thread's events and jobs.
 //! - **The compositor's GPU**: Windows names none to a window's client ([`compositor_device`]),
 //!   so the window presents on the runtime's device, as a window does where Linux names none.
 //! - **The release chord's keys** ([`HOST_OS`]): the Windows keys are SDL's GUI keys, the keys
@@ -92,9 +99,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use sdl3_sys::everything::{
-    MSG, SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
-    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN,
-    SDL_Window,
+    MSG, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_Event, SDL_GetKeyboardFocus,
+    SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowID, SDL_GetWindowProperties,
+    SDL_KeyboardEvent, SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_PushEvent, SDL_SCANCODE_LGUI,
+    SDL_SCANCODE_RGUI, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN, SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
@@ -105,12 +113,20 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SNAPSHOT, VK_TAB,
+};
+#[cfg(test)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_APPS, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND, IDCANCEL, IDOK, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW,
-    SetDlgItemTextW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_SIZING,
+    CallNextHookEx, GetForegroundWindow, GetWindowInfo, HC_ACTION, HCBT_ACTIVATE, HCBT_DESTROYWND,
+    HHOOK, IDCANCEL, IDOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WH_KEYBOARD_LL, WINDOWINFO, WM_COMMAND,
+    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_KEYUP, WM_SIZING, WM_SYSKEYUP,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -405,6 +421,23 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
     let Some(msg) = (unsafe { msg.cast::<WinMsg>().as_ref() }) else {
         return true;
     };
+    // Our low-level hook consumes Win before GetKeyState can see it. SDL's
+    // Windows pump would therefore synthesize an immediate GUI key-up.
+    // Queue the pair directly, in message order, outside SDL's key state.
+    if let Some(mut key) = captured_gui_key(msg.message, msg.wParam)
+        && HOLDING.with_borrow(|held| held.contains(&(msg.hwnd as usize)))
+    {
+        // SAFETY: SDL calls us on the UI thread. Only route to the focused
+        // window that owns this message. Focus loss lifts the guest keys.
+        unsafe {
+            let focus = SDL_GetKeyboardFocus();
+            if !focus.is_null() && handle_of(focus) == msg.hwnd {
+                key.windowID = SDL_GetWindowID(focus);
+                SDL_PushEvent(&mut SDL_Event { key });
+            }
+        }
+        return false;
+    }
     if starts_modal_loop(msg.message) {
         super::sdl_thread::sdl::modal_loop_started(msg.hwnd);
     }
@@ -413,6 +446,29 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
         unsafe { shape_drag(msg) };
     }
     UNICODE_TX.get().is_none() || forward_unicode_message(msg)
+}
+
+fn captured_gui_key(message: u32, vk: WPARAM) -> Option<SDL_KeyboardEvent> {
+    let down = match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return None,
+    };
+    let scancode = match u16::try_from(vk).ok()? {
+        VK_LWIN => SDL_SCANCODE_LGUI,
+        VK_RWIN => SDL_SCANCODE_RGUI,
+        _ => return None,
+    };
+    Some(SDL_KeyboardEvent {
+        r#type: if down {
+            SDL_EVENT_KEY_DOWN
+        } else {
+            SDL_EVENT_KEY_UP
+        },
+        scancode,
+        down,
+        ..Default::default()
+    })
 }
 
 thread_local! {
@@ -826,9 +882,234 @@ fn hresult(result: HRESULT) -> String {
     format!("{:#010x}", result.cast_unsigned())
 }
 
+thread_local! {
+    /// The UI thread's low-level keyboard hook, while a window holds the keyboard
+    /// ([`hold_keyboard`]).
+    static KEY_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+    /// The windows that hold the keyboard, by handle.
+    static HOLDING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// For each virtual key the hook took down, the window it went to (0: none), so its up goes
+    /// there too, wherever the keyboard is then.
+    static TAKEN: RefCell<[usize; 256]> = const { RefCell::new([0; 256]) };
+}
+
+/// Holds the keyboard for SDL's window `window` (`wanted`), or lets it go (the module doc, "The
+/// keyboard grab"), on the UI thread: the runtime's own low-level keyboard hook, installed while
+/// any window holds the keyboard, which takes only the keys Windows acts on before a window sees
+/// them ([`takes`]) while the window is the foreground one, and posts them to the window as the
+/// key messages Windows would have sent. The modifiers pass, so a remapper's hook further down the
+/// chain (PowerToys' Keyboard Manager) still turns them into the keys it maps them to, which then
+/// come back through this hook as injected keys. `Err` names why the hook could not be set.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn hold_keyboard(window: *mut SDL_Window, wanted: bool) -> Result<(), String> {
+    // SAFETY: the caller's promise.
+    let hwnd = unsafe { handle_of(window) } as usize;
+    if hwnd == 0 {
+        return Err("SDL names no handle of the window".into());
+    }
+    HOLDING.with_borrow_mut(|holding| {
+        holding.retain(|&held| held != hwnd);
+        if wanted {
+            holding.push(hwnd);
+        }
+    });
+    if !wanted {
+        lift_taken(|target| target == hwnd);
+    }
+    let needed = HOLDING.with_borrow(|holding| !holding.is_empty());
+    let hook = KEY_HOOK.get();
+    if needed && hook.is_null() {
+        // SAFETY: a hook of this thread's own, answered between its messages; the module's handle
+        // is the process's.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(keyboard_hook),
+                GetModuleHandleW(null()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            let error = std::io::Error::last_os_error();
+            HOLDING.with_borrow_mut(|holding| holding.retain(|&held| held != hwnd));
+            return Err(error.to_string());
+        }
+        KEY_HOOK.set(hook);
+    } else if !needed && !hook.is_null() {
+        lift_taken(|_| true);
+        // SAFETY: the hook this thread set.
+        unsafe { UnhookWindowsHookEx(hook) };
+        KEY_HOOK.set(null_mut());
+    }
+    Ok(())
+}
+
+/// Posts the up of each key the hook took down to a window `which` picks, and forgets them, so
+/// a key let go after the hook (the release chord's Windows key) never stays down in the guest.
+fn lift_taken(which: impl Fn(usize) -> bool) {
+    TAKEN.with_borrow_mut(|taken| {
+        for (vk, target) in taken.iter_mut().enumerate() {
+            if *target != 0 && which(*target) {
+                // SAFETY: posting to a handle that may be gone fails, harmlessly.
+                unsafe {
+                    PostMessageW(
+                        *target as HWND,
+                        WM_KEYUP,
+                        vk,
+                        key_lparam(0, false, true, false),
+                    )
+                };
+                *target = 0;
+            }
+        }
+    });
+}
+
+/// Whether the hook takes virtual key `vk` going down from Windows, with Alt or Ctrl down as
+/// Windows now has them (`alt`, `ctrl`, after any remapper): the Windows keys, whose chords are
+/// the shell's; Print Screen, the snipping tool's; Tab and Esc with Alt, the task switcher's;
+/// Esc with Ctrl, the Start menu's. Ctrl, Alt and Shift themselves pass, as do Win+L and
+/// Ctrl+Alt+Del, which no hook sees.
+fn takes(vk: u16, alt: bool, ctrl: bool) -> bool {
+    match vk {
+        VK_LWIN | VK_RWIN | VK_SNAPSHOT => true,
+        VK_TAB => alt,
+        VK_ESCAPE => alt || ctrl,
+        _ => false,
+    }
+}
+
+/// The `lParam` of the key message Windows would send for a key of scan code `scan`, extended or
+/// not, going up or down, with Alt down (`system`): one repeat, the scan code, the extended bit,
+/// the context code, and the previous state and transition bits of an up.
+fn key_lparam(scan: u32, extended: bool, up: bool, system: bool) -> LPARAM {
+    let mut lparam = 1 | ((scan & 0xFF) << 16);
+    if extended {
+        lparam |= 1 << 24;
+    }
+    if system {
+        lparam |= 1 << 29;
+    }
+    if up {
+        lparam |= (1 << 30) | (1 << 31);
+    }
+    lparam as i32 as LPARAM
+}
+
+/// The low-level keyboard hook ([`hold_keyboard`]): takes a key Windows would act on, for the
+/// foreground window while it holds the keyboard, and the up of each key it took down.
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: Windows passes the key's KBDLLHOOKSTRUCT with HC_ACTION.
+        let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if take_key(wparam as u32, key) {
+            return 1;
+        }
+    }
+    // SAFETY: passing the key on down the chain.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Takes the key of `message`, `key`, where [`keyboard_hook`] should, posting it to its window.
+fn take_key(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
+    let vk = (key.vkCode & 0xFF) as usize;
+    let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+    let earlier = TAKEN.with_borrow(|taken| taken[vk]);
+    let target = if up {
+        TAKEN.with_borrow_mut(|taken| taken[vk] = 0);
+        earlier
+    } else if earlier != 0 {
+        if matches!(vk as u16, VK_LWIN | VK_RWIN) {
+            return true;
+        }
+        earlier
+    } else {
+        // SAFETY: plain reads of Windows' state.
+        let foreground = unsafe { GetForegroundWindow() } as usize;
+        if !HOLDING.with_borrow(|holding| holding.contains(&foreground)) {
+            return false;
+        }
+        // SAFETY: as above; the high bit is the key's being down.
+        let (alt, ctrl) = unsafe {
+            (
+                GetAsyncKeyState(VK_MENU.into()) < 0,
+                GetAsyncKeyState(VK_CONTROL.into()) < 0,
+            )
+        };
+        if !takes(vk as u16, alt, ctrl) {
+            return false;
+        }
+        TAKEN.with_borrow_mut(|taken| taken[vk] = foreground);
+        foreground
+    };
+    if target == 0 {
+        return false;
+    }
+    let system = matches!(message, WM_SYSKEYDOWN | WM_SYSKEYUP);
+    let lparam = key_lparam(key.scanCode, key.flags & LLKHF_EXTENDED != 0, up, system);
+    // SAFETY: posting to a handle that may be gone fails, harmlessly.
+    unsafe { PostMessageW(target as HWND, message, vk, lparam) };
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_gui_edges_are_not_other_modifiers() {
+        for (vk, usage) in [(VK_LWIN, 0xe3), (VK_RWIN, 0xe7)] {
+            for msg in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
+                let key = captured_gui_key(msg, vk.into()).unwrap();
+                assert_eq!(key.scancode.0, usage);
+                assert_eq!(key.down, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
+                assert_eq!(key.r#type == SDL_EVENT_KEY_DOWN, key.down);
+            }
+        }
+        assert!(captured_gui_key(WM_KEYDOWN, VK_LCONTROL.into()).is_none());
+        assert!(captured_gui_key(WM_KEYDOWN, VK_RMENU.into()).is_none());
+        assert!(captured_gui_key(WM_COMMAND, VK_LWIN.into()).is_none());
+    }
+
+    /// The hook takes the shell's chords and leaves the modifiers to a remapper: Ctrl, Alt and
+    /// Shift alone pass, as do Tab and Esc without Alt or Ctrl.
+    #[test]
+    fn the_hook_takes_the_shells_keys_and_passes_the_modifiers() {
+        for vk in [VK_LWIN, VK_RWIN, VK_SNAPSHOT] {
+            assert!(takes(vk, false, false));
+        }
+        assert!(takes(VK_TAB, true, false) && !takes(VK_TAB, false, true));
+        assert!(takes(VK_ESCAPE, true, false) && takes(VK_ESCAPE, false, true));
+        assert!(!takes(VK_ESCAPE, false, false) && !takes(VK_TAB, false, false));
+        for vk in [
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_CONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_MENU,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_APPS,
+        ] {
+            assert!(!takes(vk, true, true), "{vk:#x}");
+        }
+    }
+
+    /// A posted key's `lParam` carries what SDL reads of it: the scan code and the extended bit,
+    /// which name the key (E0 5B, the left Windows key), and an up's transition bits.
+    #[test]
+    fn a_posted_key_carries_its_scan_code_and_extended_bit() {
+        let down = key_lparam(0x5B, true, false, false) as u32;
+        assert_eq!(down, 0x015B_0001);
+        let up = key_lparam(0x5B, true, true, false) as u32;
+        assert_eq!(up, 0xC15B_0001);
+        let alt_tab = key_lparam(0x0F, false, false, true) as u32;
+        assert_eq!(alt_tab, 0x200F_0001);
+    }
 
     /// A Windows build's title names the release chord in Windows' keys, Ctrl+Alt+Win: the
     /// constant the SDL thread passes is Windows' (the module doc), not Linux's Super.

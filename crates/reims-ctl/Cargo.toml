@@ -14,6 +14,7 @@ description = "Create, boot and manage macOS VMs on QEMU with reims-vgpu"
 [workspace]
 
 [dependencies]
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env", "wrap_help"] }
 crc32fast = "1.5.2"

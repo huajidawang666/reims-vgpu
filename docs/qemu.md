@@ -2375,6 +2375,13 @@ What differs, read from reims-ctl's code (usb/windows.rs) and QEMU's
   holding a disk mounted there: **inferred**, where Windows does not give
   that volume's extents but does give its device's number. No card reader
   has been tried on our Windows host.
+- `reims-ctl usb [NAME] --json` gives an interface the same rows: each
+  device's IDs, name, port, kinds, `usable`, `held` (it holds a disk the
+  host uses), `plugged`, and, for a VM's, `chosen`; `unlisted`, why none is
+  listed where none can be; and `said`, a sentence a device for what
+  `--add` or `--remove` did. reims-go-runtime.json declares it as
+  `usb-host-win32-v1`, which Reims-Go asks for before it shows its USB view.
+  Not run: no Rust toolchain was at hand where it was written.
 - Under WinUSB, Windows' storage driver also keeps QEMU from opening such a
   device. Under UsbDk QEMU can open every device, so without the guard a VM
   given the USB disk Windows runs from would take it from Windows as QEMU

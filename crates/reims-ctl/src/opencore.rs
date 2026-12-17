@@ -17,6 +17,7 @@
 //! An image is read as reims-util writes it: qcow2 (or raw), a GPT, and a FAT32 EFI system
 //! partition holding EFI/OC/config.plist.
 
+pub(crate) mod trackpad;
 use crate::os::FileExt;
 use crate::prebuilt::Kext;
 use crate::vm::{Graphics, ImageFormat, Vm};
