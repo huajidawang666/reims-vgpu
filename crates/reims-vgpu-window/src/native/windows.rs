@@ -99,9 +99,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use sdl3_sys::everything::{
-    MSG, SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
-    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN,
-    SDL_Window,
+    MSG, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_Event, SDL_GetKeyboardFocus,
+    SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowID, SDL_GetWindowProperties,
+    SDL_KeyboardEvent, SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_PushEvent, SDL_SCANCODE_LGUI,
+    SDL_SCANCODE_RGUI, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN, SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
@@ -420,6 +421,23 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
     let Some(msg) = (unsafe { msg.cast::<WinMsg>().as_ref() }) else {
         return true;
     };
+    // Our low-level hook consumes Win before GetKeyState can see it. SDL's
+    // Windows pump would therefore synthesize an immediate GUI key-up.
+    // Queue the pair directly, in message order, outside SDL's key state.
+    if let Some(mut key) = captured_gui_key(msg.message, msg.wParam)
+        && HOLDING.with_borrow(|held| held.contains(&(msg.hwnd as usize)))
+    {
+        // SAFETY: SDL calls us on the UI thread. Only route to the focused
+        // window that owns this message. Focus loss lifts the guest keys.
+        unsafe {
+            let focus = SDL_GetKeyboardFocus();
+            if !focus.is_null() && handle_of(focus) == msg.hwnd {
+                key.windowID = SDL_GetWindowID(focus);
+                SDL_PushEvent(&mut SDL_Event { key });
+            }
+        }
+        return false;
+    }
     if starts_modal_loop(msg.message) {
         super::sdl_thread::sdl::modal_loop_started(msg.hwnd);
     }
@@ -428,6 +446,29 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
         unsafe { shape_drag(msg) };
     }
     UNICODE_TX.get().is_none() || forward_unicode_message(msg)
+}
+
+fn captured_gui_key(message: u32, vk: WPARAM) -> Option<SDL_KeyboardEvent> {
+    let down = match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return None,
+    };
+    let scancode = match u16::try_from(vk).ok()? {
+        VK_LWIN => SDL_SCANCODE_LGUI,
+        VK_RWIN => SDL_SCANCODE_RGUI,
+        _ => return None,
+    };
+    Some(SDL_KeyboardEvent {
+        r#type: if down {
+            SDL_EVENT_KEY_DOWN
+        } else {
+            SDL_EVENT_KEY_UP
+        },
+        scancode,
+        down,
+        ..Default::default()
+    })
 }
 
 thread_local! {
@@ -981,6 +1022,9 @@ fn take_key(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
         TAKEN.with_borrow_mut(|taken| taken[vk] = 0);
         earlier
     } else if earlier != 0 {
+        if matches!(vk as u16, VK_LWIN | VK_RWIN) {
+            return true;
+        }
         earlier
     } else {
         // SAFETY: plain reads of Windows' state.
@@ -1014,6 +1058,21 @@ fn take_key(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_gui_edges_are_not_other_modifiers() {
+        for (vk, usage) in [(VK_LWIN, 0xe3), (VK_RWIN, 0xe7)] {
+            for msg in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
+                let key = captured_gui_key(msg, vk.into()).unwrap();
+                assert_eq!(key.scancode.0, usage);
+                assert_eq!(key.down, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
+                assert_eq!(key.r#type == SDL_EVENT_KEY_DOWN, key.down);
+            }
+        }
+        assert!(captured_gui_key(WM_KEYDOWN, VK_LCONTROL.into()).is_none());
+        assert!(captured_gui_key(WM_KEYDOWN, VK_RMENU.into()).is_none());
+        assert!(captured_gui_key(WM_COMMAND, VK_LWIN.into()).is_none());
+    }
 
     /// The hook takes the shell's chords and leaves the modifiers to a remapper: Ctrl, Alt and
     /// Shift alone pass, as do Tab and Esc without Alt or Ctrl.
